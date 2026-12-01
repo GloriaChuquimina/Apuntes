@@ -1,0 +1,254 @@
+==============================================================================
+PLAN DE PRUEBAS DE PERFORMANCE - MODULO DEBIT (CREDICARGO)
+Herramienta: Apache JMeter 5.6.3
+Pruebas funcionales: se realizan aparte con Karate
+==============================================================================
+
+
+1. PERFORMANCE VS. FUNCIONAL
+------------------------------------------------------------------------------
+Karate (funcional)
+  - Objetivo: verificar que responde correcto en cada caso.
+  - Validaciones: muchas (campos, casos negativos, errores 4xx).
+  - Datos: casos borde.
+  - Resultado: pasa / falla.
+
+JMeter (performance)
+  - Objetivo: verificar que aguanta carga y en que tiempos.
+  - Validaciones: minimas (codigo 200 y un campo clave).
+  - Datos: volumen y variedad.
+  - Resultado: p95, throughput, % de error.
+
+En JMeter no se prueban casos negativos ni se valida todo el JSON. Se deja un
+Response Assertion liviano por request.
+
+
+2. FLUJO DE NEGOCIO
+------------------------------------------------------------------------------
+Estados confirmados:
+  INI = Iniciado
+  PEN = Pendiente (SUPOSICION, CONFIRMAR)
+  AUT = Autorizado
+  REC = Rechazado
+
+Secuencia:
+  1. El solicitante carga el archivo de afiliacion. Los registros quedan en INI.
+  2. El solicitante pide la aprobacion al aprobador. (Pasa a PEN, a confirmar.)
+  3. El registro llega a la bandeja del aprobador.
+  4. El aprobador lo acepta (AUT) o lo rechaza (REC).
+  5. Solo los registros AUT son tomados en cuenta para el proceso de debito.
+
+Correspondencia con endpoints (probable, confirmar con el Swagger actualizado):
+  Paso 1 - Carga                -> Debit/Insert
+  Paso 2 - Solicitar aprobacion -> UpdateStatus / UpdateRegisterStatus
+  Paso 3 - Bandeja              -> Debit/GetListDebitStatus
+  Paso 4 - Aceptar / rechazar   -> Debit/UpdateRegisterStatus
+  Paso 5 - Debito               -> Debit/ProcessDebit
+
+Un registro se identifica por CompanyId + AccountId + DateUpload. Los tres
+valores deben salir de la misma fila de GetListDebitStatus.
+
+Body conocido de GetListDebitStatus:
+  { "token": "<token>", "Status": "INI,REC,PEN" }
+
+Body conocido de UpdateRegisterStatus:
+  {
+    "Token": "<token>",
+    "CompanyId": 233,
+    "AccountId": 238,
+    "DateUpload": "2024-10-22 16:06:43",
+    "StatusRegister": "PEN",
+    "UserModification": "BC3467",
+    "Observation": ""
+  }
+
+
+3. LOS TRES TESTS DE PERFORMANCE
+------------------------------------------------------------------------------
+Son tres tests distintos, no uno solo.
+
+  A. Bandeja del aprobador  -> Hay carga de consulta con muchos aprobadores e
+                               historico?
+  B. Flujo de aprobacion    -> Cargar, solicitar y autorizar/rechazar aguanta
+                               usuarios simultaneos?
+  C. Proceso de debito      -> Cuanto tarda en debitar N registros AUT y cabe
+                               en la ventana de proceso?
+
+
+3.1 TEST A - BANDEJA DEL APROBADOR (SOLO LECTURA)
+  - Usuarios que entran a la bandeja y consultan listados.
+  - Endpoints: GetListDebitStatus (filtrando PEN), GetListDebit,
+    GetListDebitDetailStatus.
+  - Carga: la mas alta de los tres (ej. 20-50 hilos) con tiempo de pensar.
+  - Datos: no se consumen; se puede repetir las veces que sea necesario.
+  - Es el script que ya esta casi listo (JMeter.DebitProcess_api.jmx).
+
+3.2 TEST B - FLUJO DE APROBACION (ESCRITURA, DATOS UNICOS)
+  Cada hilo simula el ciclo completo de un registro:
+    1. Solicitante carga el registro (Insert) -> INI.
+    2. Solicitante pide aprobacion -> PEN.
+    3. Aprobador lista la bandeja (GetListDebitStatus) y ubica su registro.
+    4. Aprobador autoriza (AUT) o rechaza (REC) con UpdateRegisterStatus.
+  - Reparto realista, por ejemplo 80% AUT y 20% REC, con un controlador de
+    probabilidad. El porcentaje real lo debe dar negocio.
+  - Carga baja: 5-15 hilos, porque son escrituras.
+  - Cada iteracion usa un registro propio; dos hilos no pueden aprobar el
+    mismo registro.
+  - Dos tokens: solicitante y aprobador son usuarios distintos
+    (TOKEN_SOLICITANTE y TOKEN_APROBADOR).
+  - Extraer con JSR223 una fila aleatoria de $.data[*] y guardar companyId,
+    accountId, dateUpload y status de esa misma fila.
+
+3.3 TEST C - PROCESO DE DEBITO (EL MAS CRITICO)
+  - Mide volumen, no usuarios concurrentes.
+  - Se dejan N registros en AUT, se ejecuta ProcessDebit y se mide el tiempo
+    total y los registros por segundo.
+  - Escalones: 1.000 -> 10.000 -> 50.000 -> volumen maximo esperado en un dia.
+  - Hilos: 1 o muy pocos, porque en produccion lo dispara un operador o un
+    proceso.
+  - Pregunta de fondo: con el volumen del mes mas alto, termina dentro de la
+    ventana de proceso?
+  - Solo debe procesar AUT y dejar intactos los REC. Eso se verifica en Karate;
+    en JMeter solo se mide cuanto tarda.
+
+Orden recomendado de ejecucion:
+  1) A solo (linea base)
+  2) B solo
+  3) A + B juntos (en produccion los aprobadores consultan mientras otros cargan)
+  4) C aislado
+
+
+4. DATOS DE PRUEBA
+------------------------------------------------------------------------------
+Los registros se consumen: pasan una sola vez por INI -> PEN -> AUT/REC.
+Dos estrategias:
+  - Flujo autocontenido: cada iteracion genera sus propios datos (Insert).
+    Necesita payloads o archivos unicos.
+  - Datos precargados: se cargan N registros antes de la prueba y cada hilo
+    toma uno distinto desde un CSV Data Set Config. Mas controlado y simple.
+
+
+5. METRICAS Y CRITERIOS DE ACEPTACION
+------------------------------------------------------------------------------
+(Los valores son ejemplos; deben acordarse con negocio y operaciones ANTES de
+correr.)
+
+  Metrica                 Donde        Ejemplo de criterio
+  p95 de respuesta        A y B        < 2 s consultas, < 3 s escrituras
+  % de errores            A y B        < 1 %
+  Throughput (req/s)      A y B        Minimo exigido por la carga esperada
+  Tiempo total del debito C            Dentro de la ventana operativa
+  Registros por segundo   C            Suficiente para el volumen del mes pico
+  Estabilidad             Soak 1-2 h   Sin degradacion progresiva
+
+
+6. PLANNING PASO A PASO
+------------------------------------------------------------------------------
+Paso 1 - Validar el script con 1 usuario (aprox. 1 hora)
+  THREADS=1, DURATION=60, View Results Tree habilitado. Confirmar que el Auth
+  entrega el token y que los requests dan 200. Luego deshabilitar View Results
+  Tree.
+
+Paso 2 - Definir criterios de aceptacion
+  Con el equipo y antes de correr. Necesitas el numero real de usuarios
+  concurrentes esperados.
+
+Paso 3 - Completar los endpoints de lectura
+  Agregar los bodies de GetListDebit, GetListDebitDetailStatus y
+  GetModificableStatus y habilitarlos.
+
+Paso 4 - Smoke de carga (5 usuarios, 2 min)
+  jmeter -n -t JMeter.DebitProcess_api.jmx -l smoke.jtl -JTHREADS=5 -JRAMP=10
+         -JDURATION=120 -JPASSWORD=xxx -JBASIC_AUTH=xxx -JIAM_AUTH=xxx
+
+Paso 5 - Load test (carga esperada, 10-15 min)
+  jmeter -n -t JMeter.DebitProcess_api.jmx -l load.jtl -e -o reporte_load
+         -JTHREADS=20 -JRAMP=60 -JDURATION=600 ...
+  Comparar p95, errores y throughput contra los criterios del Paso 2.
+
+Paso 6 - Stress
+  Subir escalones (40, 60, 80 hilos) hasta que los tiempos se degraden o
+  aparezcan errores. Ese es el punto de quiebre.
+
+Paso 7 - Soak (opcional, 1-2 h con carga media)
+  Detecta fugas de memoria y conexiones. Verificar que el token no expire a
+  mitad de prueba; si la vigencia es menor que la duracion, renovarlo dentro
+  del flujo.
+
+Paso 8 - Escrituras en un script aparte (Test B)
+  Insert, UpdateStatus, UpdateRegisterStatus, ProcessDebit y
+  UpdateDebitStatusOperation modifican datos. Usar un CSV Data Set Config,
+  Throughput Controller y volumen bajo.
+  CleasingData y Report/GenerateArchive quedan fuera de este script.
+
+Paso 9 - Test C (ProcessDebit) aislado
+  Con volumenes crecientes de registros AUT.
+
+Paso 10 - Reporte
+  Entregar el HTML generado con -e -o: tabla de resultados vs. criterios,
+  hallazgos y recomendaciones.
+
+
+7. BUENAS PRACTICAS
+------------------------------------------------------------------------------
+  - Parametrizar la carga con __P: THREADS, RAMP, DURATION, THINK_MIN,
+    THINK_RANGE. El mismo .jmx sirve para load, stress, spike y soak.
+  - Think time realista con Uniform Random Timer.
+  - Ejecutar siempre por CLI, no por GUI.
+  - Deshabilitar View Results Tree y Debug Sampler antes de la corrida.
+  - No subir credenciales al repo; pasarlas por -J o por un .properties
+    ignorado en git.
+  - Las variables del setUp Thread Group no llegan a otros Thread Groups: por
+    eso el token se guarda con props.put("TOKEN", ...) y se lee con
+    ${__P(TOKEN)}.
+
+
+8. ALERTAS
+------------------------------------------------------------------------------
+  1. UpdateRegisterStatus no aparecia en el Swagger mostrado; alli estaba
+     UpdateStatusRegisterDebit. En Postman hay pestanas como GetListDebitNew,
+     asi que el Swagger podria estar desactualizado. Confirmar la lista real
+     de endpoints.
+  2. ProcessDebit probablemente ejecuta debitos reales o llama a otro sistema.
+     Confirmar que el ambiente usa mock o sandbox del banco/core y no cuentas
+     reales.
+  3. Cargar volumen en DEVODS00 deja datos basura. Definir como se limpian o
+     si el ambiente es reiniciable.
+  4. El Swagger apunta a localhost:7056 y JMeter a DEVODS00:4433. Confirmar
+     que la carga va al ambiente correcto y que el equipo esta informado.
+  5. BASIC_AUTH, IAM_AUTH y PASSWORD aparecian como valores por defecto en las
+     capturas: no compartirlos en el repo.
+
+
+9. QUE VA A KARATE Y QUE VA A JMETER
+------------------------------------------------------------------------------
+Karate (funcional):
+  - Un registro REC no se debita.
+  - Solo los AUT entran a ProcessDebit.
+  - Transiciones de estado validas e invalidas.
+  - El aprobador no puede aprobar sus propias cargas (si la regla existe).
+
+JMeter (performance):
+  - Cuanto tardan esos mismos pasos con volumen y concurrencia.
+  - Que el 200 se mantenga bajo carga.
+
+
+10. LO QUE FALTA PARA ARMAR LA VERSION 2 DEL JMX
+------------------------------------------------------------------------------
+  1. Confirmar si PEN es el estado de "pendiente de aprobacion".
+  2. Body y respuesta de: Insert (o como se carga el archivo), solicitar
+     aprobacion, autorizar/rechazar y ProcessDebit.
+  3. Bodies de GetListDebit, GetListDebitDetailStatus y GetModificableStatus.
+  4. Credenciales o enrollments de prueba de un solicitante y un aprobador.
+  5. Volumen real esperado: registros por archivo, archivos por dia y
+     aprobadores concurrentes en la bandeja.
+  6. Confirmacion de que ProcessDebit corre contra un ambiente seguro.
+
+Entregables previstos:
+  - JMeter.DebitProcess_api.jmx (Test A, ya generado)
+  - Script del Test B (flujo de aprobacion, con dos tokens y CSV de datos)
+  - Script del Test C (ProcessDebit por volumen)
+
+==============================================================================
+FIN DEL DOCUMENTO
+==============================================================================
